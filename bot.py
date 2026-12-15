@@ -60,6 +60,8 @@ DEFAULT = {
     "popup_color": [0, 0, 0],
     "popup_text": "9999",          # adet kutusuna yazilacak (hepsini tasimak icin)
 
+    "always_on_top": True,         # bot penceresi (kucultulmedikce) her zaman ustte kalsin
+    "capture_delay": 5,           # Kaydet'e bastiktan sonra kac sn beklenip oyuna gecilsin (bu surede girdi sayilmaz)
     "key_hold_sec": 0.12,          # tusa basili tutma suresi
     "mouse_hold_sec": 0.2,         # fare tusunu basili tutma suresi
     "step_delay": 0.8,             # pencere acildiktan sonra bekleme
@@ -125,6 +127,7 @@ class BotApp:
         root.resizable(False, False)
         self.build_ui()
         self.refresh_labels()
+        self.apply_topmost(save=False)
 
         try:
             keyboard.add_hotkey(self.cfg["hotkey"], lambda: self.root.after(0, self.toggle))
@@ -146,7 +149,13 @@ class BotApp:
         tk.Entry(top, textvariable=self.interval_var, width=6).grid(row=0, column=3, sticky="w", **pad)
         self.close_var = tk.BooleanVar(value=cfg["close_after"])
         tk.Checkbutton(top, text="Botun actigi cantalari isi bitince kapat", variable=self.close_var).grid(
-            row=1, column=0, columnspan=4, sticky="w")
+            row=1, column=0, columnspan=2, sticky="w")
+        tk.Label(top, text="Kayit oncesi bekleme (sn):").grid(row=1, column=2, sticky="e")
+        self.capdelay_var = tk.StringVar(value=str(cfg["capture_delay"]))
+        tk.Entry(top, textvariable=self.capdelay_var, width=6).grid(row=1, column=3, sticky="w", **pad)
+        self.topmost_var = tk.BooleanVar(value=cfg["always_on_top"])
+        tk.Checkbutton(top, text="Program her zaman ustte kalsin (kucultmedikce)", variable=self.topmost_var,
+                       command=self.apply_topmost).grid(row=2, column=0, columnspan=4, sticky="w")
 
         pos = tk.LabelFrame(self.root, text="Kayitlar - Kaydet'e bas, sonra oyunda TIKLA ya da TUSA bas")
         pos.grid(row=1, column=0, sticky="we", **pad)
@@ -284,6 +293,17 @@ class BotApp:
             self.calib_lbl.config(text=f"Kalibrasyon: YOK (ya da slot duzeni degisti, tekrar yap)  |  {vip_txt}",
                                   fg="#c62828")
 
+    def apply_topmost(self, save=True):
+        """Bot penceresini her zaman ustte tutar. Simge durumuna kucultunce yine kucultulur."""
+        on = bool(self.topmost_var.get())
+        try:
+            self.root.attributes("-topmost", on)
+        except Exception:
+            pass
+        self.cfg["always_on_top"] = on
+        if save:
+            save_config(self.cfg)
+
     def log(self, text):
         self.root.after(0, lambda: self.status.config(text=text))
 
@@ -293,10 +313,14 @@ class BotApp:
         self.capture_id += 1
         my_id = self.capture_id
         kind = KIND[key]
-        if kind == "action":
-            self.status.config(text=f"[{LABEL[key]}] Simdi oyunda butona TIKLA ya da kullandigin TUSA bas...")
-        else:
-            self.status.config(text=f"[{LABEL[key]}] Fareyi yerine getirip TIKLA ya da bir TUSA bas...")
+        try:
+            grace = max(2, int(self.capdelay_var.get()))
+        except ValueError:
+            grace = self.cfg["capture_delay"]
+        self.cfg["capture_delay"] = grace
+        self.cfg["window_title"] = self.title_var.get().strip()
+        self.status.config(text=f"[{LABEL[key]}] Hazirlaniyor, oyuna geciliyor...")
+        ignore = {"alt", "tab", "windows", "left windows", "right windows", "menu"}  # oyuna gecis tuslari
 
         events = queue.Queue()
         hook = keyboard.hook(lambda e: events.put(e) if e.event_type == "down" else None)
@@ -305,12 +329,29 @@ class BotApp:
             result = None
             try:
                 t0 = time.time()
-                time.sleep(0.4)
-                while not events.empty():       # Kaydet tiklamasindan kalanlari at
+                self.focus_game()               # oyunu one getir (pencere adi eslesirse)
+                # Bekleme suresi: bu surede oyuna kendin de gecebilirsin, hicbir girdi kayda alinmaz
+                for n in range(grace, 0, -1):
+                    if my_id != self.capture_id:
+                        return
+                    self.log(f"[{LABEL[key]}] {n} sn sonra kayit baslayacak. Oyuna gec ve hazirlan...")
+                    time.sleep(1)
+                if kind == "action":
+                    self.log(f"[{LABEL[key]}] SIMDI oyunda butona TIKLA ya da kullandigin TUSA bas!")
+                else:
+                    self.log(f"[{LABEL[key]}] SIMDI fareyi yerine getirip SHIFT'e bas (ya da tikla)!")
+                try:
+                    import winsound
+                    winsound.Beep(1200, 150)    # "kayit basladi" sesi
+                except Exception:
+                    pass
+                while not events.empty():       # bekleme suresindeki tum tuslari at
                     events.get_nowait()
                 user32 = ctypes.windll.user32
+                t0 = time.time()
                 while (user32.GetAsyncKeyState(0x01) & 0x8000) and time.time() - t0 < 2:
-                    time.sleep(0.01)            # sol tus birakilsin
+                    time.sleep(0.01)            # sol tus basiliysa birakilsin
+                t0 = time.time()
                 while my_id == self.capture_id and time.time() - t0 < 60:
                     how = name = None
                     if user32.GetAsyncKeyState(0x01) & 0x8000:
@@ -318,7 +359,8 @@ class BotApp:
                     else:
                         try:
                             e = events.get_nowait()
-                            how, name = "key", e.name
+                            if e.name not in ignore:
+                                how, name = "key", e.name
                         except queue.Empty:
                             pass
                     if how:
